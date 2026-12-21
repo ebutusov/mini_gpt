@@ -298,7 +298,7 @@ class GPT(nn.Module):
         return logits, loss
 
     @torch.no_grad()  # no gradients needed while generating: saves memory and time
-    def generate(self, idx, max_new_tokens, temperature=1.0, top_k=None):
+    def generate(self, idx, max_new_tokens, temperature=1.0, top_k=None, stop_id=None):
         """
         Autoregressive generation: predict one token, append it, repeat.
 
@@ -307,7 +307,13 @@ class GPT(nn.Module):
                       < 1.0 -> sharper, safer, more repetitive
                       > 1.0 -> flatter, more random, more "creative"
         top_k:        if set, only the k most likely tokens may be sampled.
+        stop_id:      if set, stop as soon as every sequence has produced this
+                      token (e.g. GPT-2's <|endoftext|>: "the story is over").
+                      With one sequence the stop token is not included in
+                      the result. With several, the ones that finish early
+                      are padded with stop_id: cut each at its first stop_id.
         """
+        done = torch.zeros(idx.size(0), dtype=torch.bool, device=idx.device)
         for _ in range(max_new_tokens):
             # The model can only see block_size tokens, so crop to the last ones.
             idx_cond = idx[:, -self.config.block_size:]
@@ -325,5 +331,14 @@ class GPT(nn.Module):
             # Sample (not argmax!) so the output is varied, like rolling a
             # weighted die.
             next_id = torch.multinomial(probs, num_samples=1)  # (B, 1)
+
+            if stop_id is not None:
+                # A sequence that has already finished keeps emitting stop_id
+                # (padding) while the others in the batch carry on.
+                next_id[done] = stop_id
+                done |= next_id[:, 0] == stop_id
+                if done.all():
+                    break
+
             idx = torch.cat((idx, next_id), dim=1)      # (B, T+1)
         return idx

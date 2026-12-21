@@ -12,8 +12,10 @@ Usage:
     python train.py                    # default model, ~10.8M params (wants a GPU)
     python train.py --preset tiny      # small model that trains on a CPU in minutes
     python train.py --max_iters 2000 --n_layer 4      # override any setting
+    python train.py --preset tinystories   # ~51M params on TinyStories, ~30 min on an RTX 5080
 
-Run prepare.py first so that data/train.bin, data/val.bin and data/vocab.json exist.
+Run prepare.py first so that train.bin, val.bin and vocab.json exist in the data
+folder (data/ by default; prepare.py --dataset tinystories writes data/tinystories/).
 """
 
 import argparse
@@ -26,7 +28,7 @@ import numpy as np
 import torch
 
 from model import GPT, GPTConfig
-from prepare import CharTokenizer
+from prepare import load_tokenizer
 
 # -----------------------------------------------------------------------------
 # Settings ("hyperparameters")
@@ -45,6 +47,7 @@ DEFAULTS = dict(
     # --- bookkeeping ---
     eval_interval=250,      # how often to measure train/val loss
     eval_iters=200,         # how many batches to average when measuring loss
+    data_dir="data",        # folder with train.bin, val.bin and vocab.json (from prepare.py)
     out_dir="out",
     seed=1337,
     device="auto",          # "auto", "cuda", "cpu" or "mps"
@@ -56,6 +59,14 @@ PRESETS = {
     "tiny": dict(n_layer=4, n_head=4, n_embd=64, block_size=64, dropout=0.0,
                  batch_size=32, max_iters=2000, learning_rate=2e-3, min_lr=2e-4,
                  eval_interval=200, eval_iters=50),
+    # ~51M parameters (25.7M of them the 50257-token embedding table) on
+    # TinyStories with the GPT-2 tokenizer. There are 541M training tokens,
+    # far more than this run gets through (about 20000 * 32 * 256 = 164M), so
+    # the model never sees a story twice and cannot overfit: no dropout needed.
+    "tinystories": dict(data_dir="data/tinystories", out_dir="out_tinystories",
+                        n_layer=8, n_head=8, n_embd=512, block_size=256, dropout=0.0,
+                        batch_size=32, max_iters=20000, learning_rate=1e-3, min_lr=1e-4,
+                        warmup_iters=500, eval_interval=1000, eval_iters=100),
 }
 
 
@@ -171,9 +182,11 @@ def main():
     # ---- data ---------------------------------------------------------------
     # np.memmap reads the file lazily from disk instead of loading it all into
     # RAM. Irrelevant for 1 MB, essential for gigabytes.
-    train_data = np.memmap(os.path.join("data", "train.bin"), dtype=np.uint16, mode="r")
-    val_data = np.memmap(os.path.join("data", "val.bin"), dtype=np.uint16, mode="r")
-    tok = CharTokenizer.load(os.path.join("data", "vocab.json"))
+    data_dir = cfg["data_dir"]
+    train_data = np.memmap(os.path.join(data_dir, "train.bin"), dtype=np.uint16, mode="r")
+    val_data = np.memmap(os.path.join(data_dir, "val.bin"), dtype=np.uint16, mode="r")
+    tok = load_tokenizer(data_dir)  # character-level or GPT-2, whichever prepare.py used
+    print(f"Data: {data_dir}   train tokens {len(train_data):,}   vocab {tok.vocab_size}")
     splits = {"train": train_data, "val": val_data}
 
     # ---- model --------------------------------------------------------------
@@ -239,9 +252,9 @@ def main():
                 torch.save({
                     "model": model.state_dict(),
                     "model_args": model_args,
-                    # Store the vocabulary too, so the checkpoint still decodes
+                    # Store the tokenizer too, so the checkpoint still decodes
                     # correctly after prepare.py is run on a different text.
-                    "chars": tok.chars,
+                    "vocab": tok.meta(),
                     "iter": it,
                     "val_loss": best_val,
                     "train_config": cfg,
@@ -272,9 +285,10 @@ def main():
 
     # A quick taste of what the model learned.
     model.eval()
-    start = torch.tensor([tok.encode("\n")], dtype=torch.long, device=device)
+    start = torch.tensor([tok.start_ids], dtype=torch.long, device=device)
     print("-" * 60)
-    print(tok.decode(model.generate(start, 300, temperature=0.8, top_k=40)[0].tolist()))
+    out = model.generate(start, 300, temperature=0.8, top_k=40, stop_id=getattr(tok, "eot", None))
+    print(tok.decode(out[0, len(tok.start_ids):].tolist()))
 
 
 if __name__ == "__main__":
