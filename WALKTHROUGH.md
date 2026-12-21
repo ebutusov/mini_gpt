@@ -1,15 +1,17 @@
 # mini-GPT: a walkthrough
 
 This project is a complete, working GPT: the model itself is about 330 lines of
-heavily commented PyTorch (about 830 lines across four files). It trains on Shakespeare (or any text you give it) and learns to write
-text in the same style. Architecturally it is the same thing as GPT-2. It is
-just much smaller and works on characters instead of sub-words.
+heavily commented PyTorch (about 1,000 lines across four files). It trains on
+Shakespeare (or any text you give it) and learns to write text in the same
+style. Architecturally it is the same thing as GPT-2. It is just much smaller
+and, by default, works on characters instead of sub-words. Part 5 switches to
+GPT-2's sub-word tokens and the TinyStories dataset to get coherent English.
 
 Read this file top to bottom with the source code open next to it.
 
 | File | What it does |
 |---|---|
-| [prepare.py](prepare.py) | Downloads text, builds the character vocabulary, encodes the text into integers |
+| [prepare.py](prepare.py) | Downloads text, builds the vocabulary (characters or GPT-2 tokens), encodes the text into integers |
 | [model.py](model.py) | The GPT itself: embeddings, attention, MLP, blocks, generation |
 | [train.py](train.py) | The training loop: batches, loss, backprop, AdamW, LR schedule, checkpoints |
 | [sample.py](sample.py) | Loads a trained checkpoint and generates text from a prompt |
@@ -137,8 +139,8 @@ or just memorized the training text.
 > split into pieces. The vocabulary has about 50,000 to 200,000 tokens. Each
 > token then carries more meaning, so the model can see more text within the
 > same context length. The model code does not change at all; only
-> `vocab_size` gets bigger. To try it, the `tiktoken` library gives you GPT-2's
-> tokenizer in two lines.
+> `vocab_size` gets bigger. [Part 5](#part-5-getting-real-sentences-tinystories)
+> does exactly this with GPT-2's tokenizer.
 
 ### Step 2: Batches ([train.py](train.py) `get_batch`)
 
@@ -526,7 +528,165 @@ before training on the other text.
 
 ---
 
-## Part 5: Experiments to deepen your understanding
+## Part 5: Getting real sentences (TinyStories)
+
+The Shakespeare model writes text that *looks* like a play but rarely means
+anything. Three things hold it back, and none of them is the model code:
+
+1. **The data.** A model can only imitate what it reads. Train it on
+   Shakespeare and the best it can do is archaic, Shakespeare-flavoured text.
+2. **Too little data.** 1 MB is about 300,000 words. As Step 10 showed, the
+   10.7M-parameter model starts memorizing after about 1,750 steps. A bigger
+   model or longer training only makes that worse.
+3. **Characters as tokens.** The model must learn spelling before words and
+   words before grammar, and its 256-character window holds only about 50
+   words.
+
+The fix is to change the data and the tokenizer while keeping the same
+`model.py`.
+
+### The dataset
+
+[TinyStories](https://huggingface.co/datasets/roneneldan/TinyStories)
+(Eldan & Li, 2023) is about 2.7 million short children's stories, written by
+GPT-4 using only words a 3–4-year-old knows. It was made to answer one
+question: how small can a language model be and still write fluent, coherent
+English? The answer turned out to be a few million parameters, *if* the data
+is simple and plentiful. That makes it ideal for a model this size.
+
+### The tokenizer
+
+`prepare.py --dataset tinystories` uses GPT-2's Byte-Pair Encoding through
+OpenAI's `tiktoken` library (class `GPT2Tokenizer` in
+[prepare.py](prepare.py)):
+
+```
+'Once upon a time, there was a little girl named Lily.'
+  -> [7454, 2402, 257, 640, 11, 612, 373, 257, 1310, 2576, 3706, 20037, 13]
+```
+
+That is 13 tokens instead of 53 characters. Common words are single tokens,
+so the model never has to learn spelling, and the 256-token window now holds
+about 200 words: a whole story. Each story ends with a special token,
+`<|endoftext|>` (id 50256), so the model also learns where stories end. With
+no prompt, `sample.py` starts from that token, which means "begin a new story".
+
+Two things change in the model, and both come from `vocab_size` growing from
+65 to 50,257:
+
+- The token embedding becomes a 50,257 × 512 table: 25.7M parameters, half
+  the model. (Weight tying means `lm_head` reuses it rather than adding
+  another 25.7M.)
+- The initial loss is now about ln(50257) ≈ **10.8** instead of 4.17. The
+  sanity check from Step 8 still works; it just checks a different number.
+
+Losses from the two setups **cannot be compared** with each other. A
+character-level loss of 1.5 is per *character*, while a GPT-2-token loss of
+1.5 is per *token* (about 4 characters), so it is a much harder target.
+
+### Running it
+
+```powershell
+.venv\Scripts\python -m pip install tiktoken
+```
+
+```powershell
+.venv\Scripts\python prepare.py --dataset tinystories
+```
+
+This downloads 2.2 GB into `data/tinystories/` and encodes it, which takes
+about a minute: 541M training tokens and 5.5M validation tokens (TinyStories
+ships its own validation file). The text is encoded in 32 MB chunks, so it
+never needs 2 GB of RAM.
+
+```powershell
+.venv\Scripts\python train.py --preset tinystories
+```
+
+The `tinystories` preset (see `PRESETS` in [train.py](train.py)) reads
+`data/tinystories/`, writes `out_tinystories/`, and uses a 51M-parameter model
+(8 layers, 8 heads, `n_embd` 512). Compared with the Shakespeare defaults:
+
+- **`dropout=0.0`**. 20,000 steps × 32 sequences × 256 tokens = 164M tokens,
+  less than a third of the dataset, so the model never sees the same story
+  twice and cannot memorize. Dropout would only slow learning.
+- **`batch_size=32`**. The logits are now `(B, T, 50257)`, which is 770× wider
+  than before. Halving the batch keeps their memory reasonable.
+
+A real run on an RTX 5080 (28 minutes):
+
+```
+Initial loss 10.8942  (expected about ln(50257) = 10.8249)
+step     0 | train loss 10.8949 | val loss 10.8952 | lr 2.00e-06 | 5.1s
+step  1000 | train loss 2.2468 | val loss 2.2434 | lr 9.99e-04 | 99.0s
+step  5000 | train loss 1.6768 | val loss 1.6742 | lr 8.87e-04 | 431.2s
+step 10000 | train loss 1.5056 | val loss 1.4976 | lr 5.68e-04 | 841.2s
+step 15000 | train loss 1.3879 | val loss 1.3889 | lr 2.38e-04 | 1251.4s
+step 20000 | train loss 1.3297 | val loss 1.3326 | lr 1.00e-04 | 1661.0s
+```
+
+Unlike Shakespeare, train and val loss stay together the whole way: no
+overfitting, because no story is ever seen twice. Val loss is still falling
+at the end, so `--max_iters 40000` (about an hour) would make it better
+again. Even after 300 steps (30 seconds) the output is already mostly
+English, which shows how much of the improvement comes from the data and the
+tokenizer rather than from training time.
+
+Generate stories with:
+
+```powershell
+.venv\Scripts\python sample.py --ckpt out_tinystories\ckpt.pt
+```
+
+```powershell
+.venv\Scripts\python sample.py --ckpt out_tinystories\ckpt.pt --prompt "Tom wanted to fly."
+```
+
+Real output (`--seed 1`, no prompt):
+
+```
+Once upon a time, there was a little girl named Lily. She loved to read
+books. Every day, she would sit under a big tree and read her favorite book
+[...]
+Lily and the graceful cat went to the park. They played together all day.
+They had so much fun. When the sun went down, Lily said, "Goodbye, Kitty. I
+will read the story now." And they went home, smiling and excited about the
+new story.
+```
+
+And with the prompt `"Tom wanted to fly."`:
+
+```
+Tom wanted to fly. He saw a big bird with a hook. The bird was also happy.
+Tom said, "Wow! I want to fly like the bird!" The bird said, "I can try too!"
+[...]
+Tom and the bird flew together. They had fun. Tom was happy. He learned that
+the bird was a good friend.
+```
+
+The grammar is correct, the characters stay consistent, and the stories have
+a beginning, a middle and an end. Small slips remain (a dance-capable "dog"
+and "ball", a bird with a hook), and more training or a bigger model reduces
+them.
+
+The model ends each story with `<|endoftext|>`, and then, having learned
+that one story follows another, happily starts the next one. `sample.py`
+therefore stops at that token (`generate(..., stop_id=...)` in
+[model.py](model.py)). Pass `--keep_going` to watch it write story after
+story, separated by `<|endoftext|>`.
+
+### What is still missing
+
+The stories are coherent but simple, because that is all the data contains.
+Ask it about anything outside a toddler's world and it will steer back to
+parks, puppies and moms. Writing about everything takes data about everything
+(for example OpenWebText, 9 billion tokens), a model of 100M+ parameters, and
+hours to days of GPU time. That is the step from here to nanoGPT's GPT-2
+reproduction.
+
+---
+
+## Part 6: Experiments to deepen your understanding
 
 1. **Break the sanity check.** In `_init_weights`, change `std=0.02` to
    `std=1.0`. The initial loss will be far above 4.17. Why?
@@ -550,12 +710,13 @@ before training on the other text.
    be about the same (not bit-identical) and training noticeably faster.
 7. **Scale up.** Try `--n_layer 8 --n_embd 512 --n_head 8` and watch for
    overfitting. Then try `--dropout 0.3`.
-8. **Swap the tokenizer.** Use `tiktoken` (GPT-2 BPE) instead of
-   `CharTokenizer`. That means changing `prepare.py`, plus the places in
-   `train.py` and `sample.py` that build a `CharTokenizer`, and setting
-   `vocab_size` to 50257 (ids still fit in `uint16`). Be warned: a
-   50257 × 384 embedding adds about 19M parameters, and on 1 MB of text the
-   model will overfit very quickly. Use a bigger dataset.
+8. **Feel what the tokenizer buys you.** Part 5 changed two things at once,
+   the data and the tokenizer. Separate them: run
+   `prepare.py --input data\tinystories\TinyStoriesV2-GPT4-valid.txt` to get a
+   *character-level* version of 22 MB of stories (this overwrites `data/`),
+   and train the default model on it. Compare the
+   stories with the GPT-2-token model's. Remember that the two losses are not
+   comparable (Part 5).
 
 ### Where to go next
 

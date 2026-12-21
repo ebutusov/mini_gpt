@@ -3,3 +3,4 @@
 # (pick the CUDA version for your card at https://pytorch.org/get-started/locally/)
 torch>=2.4
 numpy
+tiktoken      # GPT-2 tokenizer, only needed for prepare.py --dataset tinystories
